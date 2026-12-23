@@ -116,6 +116,8 @@ public class ViaTabMasterV2 implements IXposedHookLoadPackage {
     // 这样既不会漏拦（z0 可能延后触发 D7），也不会永久挂住（导致面板打不开）。
     private static volatile long SHELL_SUPPRESS_UNTIL = 0L;
     private static volatile boolean CREATING_GROUP = false;
+    // 锁定提示节流（滑动删除可能多次回调，避免 Toast 刷屏）
+    private static volatile long LOCK_TOAST_AT = 0L;
     // 拖动中：当前悬停的组、正在拖的标签。松手时才真正并入，避免"一碰就吸进去"
     private static volatile int HOVER_GROUP = -1;
     private static volatile int ARMED_GROUP = -1;   // 震动已触发 → 松手才允许归组
@@ -350,6 +352,7 @@ public class ViaTabMasterV2 implements IXposedHookLoadPackage {
         saveLockedIds(ids);
         log((lock ? "锁定整组" : "解锁整组") + " gid=" + gid + " 成员数=" + membersOf(gid).size());
         refresh();
+        forceRebind(120);   // ★ 锁图标由渲染层按 isLocked 绘制，必须重绑才即时显示/消失
     }
 
     private static boolean isGroupLocked(int gid) {
@@ -2461,6 +2464,7 @@ public class ViaTabMasterV2 implements IXposedHookLoadPackage {
         log("标签" + (lock ? "已锁定" : "已解锁") + " id=" + id);
         try { Toast.makeText(appCtx, lock ? "🔒 标签已锁定" : "🔓 标签已解锁", Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) {}
         refresh();
+        forceRebind(120);   // ★ 锁图标由渲染层按 isLocked 绘制，必须重绑才即时显示/消失
     }
 
     /** 结束一次建组流程：复位锁与抑制标记（任何路径都必须调用，否则后续建组会被当作重复请求） */
@@ -3883,6 +3887,8 @@ public class ViaTabMasterV2 implements IXposedHookLoadPackage {
                                 if (isLocked(id)) {
                                     p.setResult(null);       // 只保护锁定标签；组内成员允许删除
                                     log("点击关闭：保护锁定标签 id=" + id);
+                                    try { Toast.makeText(appCtx, "🔒 标签已锁定，无法关闭", Toast.LENGTH_SHORT).show(); }
+                                    catch (Throwable ignored) {}
                                 }
                             } catch (Throwable t) { log("删除保护异常: " + t); }
                         }
@@ -3913,6 +3919,13 @@ public class ViaTabMasterV2 implements IXposedHookLoadPackage {
                         if (isLocked(id)) {
                             p.setResult(null);   // 只保护锁定标签；组内成员允许删除
                             log("滑动删除：保护锁定标签 id=" + id);
+                            // 滑动可能多次回调，1.5s 内只提示一次，避免刷屏
+                            long now = System.currentTimeMillis();
+                            if (now - LOCK_TOAST_AT > 1500L) {
+                                LOCK_TOAST_AT = now;
+                                try { Toast.makeText(appCtx, "🔒 标签已锁定，无法关闭", Toast.LENGTH_SHORT).show(); }
+                                catch (Throwable ignored) {}
+                            }
                             // 恢复行状态（滑出去的行要弹回来）
                             try {
                                 android.view.View v = itemViewOf(p.args[0]);
@@ -3948,6 +3961,13 @@ public class ViaTabMasterV2 implements IXposedHookLoadPackage {
                         if (isLocked(id)) {
                             p.setResult(null);
                             log("A0 拦截删除锁定标签 id=" + id + " pos=" + pos);
+                            // 点X/滑动最终都走这里：1.5s 节流提示，避免与 e3/滑动分支重复刷屏
+                            long now = System.currentTimeMillis();
+                            if (now - LOCK_TOAST_AT > 1500L) {
+                                LOCK_TOAST_AT = now;
+                                try { Toast.makeText(appCtx, "🔒 标签已锁定，无法关闭", Toast.LENGTH_SHORT).show(); }
+                                catch (Throwable ignored) {}
+                            }
                             new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
                                 @Override public void run() {
                                     try {
